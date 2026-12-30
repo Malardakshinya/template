@@ -1,0 +1,108 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Week 07 SQS Lambda SNS CloudWatch serverless workflow
+Parameters:
+  NotificationEmail:
+    Type: String
+    Description: Email address to receive processing notifications
+Resources:
+  ProcessingQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: malar-processing-queue
+      VisibilityTimeout: 180
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: malar-processing-notifications
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+  ProcessorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaSQSQueueExecutionRole
+      Policies:
+        - PolicyName: PublishProcessingNotifications
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref NotificationTopic
+  ProcessorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: malar-json-processor
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt ProcessorRole.Arn
+      Timeout: 30
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref NotificationTopic
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import boto3
+          sns = boto3.client('sns')
+          def lambda_handler(event, context):
+              for record in event['Records']:
+                  data = json.loads(record['body'])
+                  name = data.get('name', 'Unknown')
+                  task = data.get('task', 'Unknown')
+                  status = data.get('status', 'Unknown')
+                  result = {'name': name, 'task': task, 'status': status}
+                  print('Processed:', json.dumps(result))
+                  sns.publish(
+                      TopicArn=os.environ['TOPIC_ARN'],
+                      Subject='Lambda processing completed',
+                      Message=json.dumps(result, indent=2)
+                  )
+              return {'statusCode': 200, 'body': 'Processing completed'}
+  QueueTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt ProcessingQueue.Arn
+      FunctionName: !Ref ProcessorFunction
+      BatchSize: 1
+      Enabled: true
+  ErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: malar-lambda-error-alarm
+      AlarmDescription: More than one Lambda invocation error in five minutes
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ProcessorFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref NotificationTopic
+Outputs:
+  QueueUrl:
+    Value: !Ref ProcessingQueue
+  LambdaName:
+    Value: !Ref ProcessorFunction
+  SnsTopicArn:
+    Value: !Ref NotificationTopic
+  AlarmName:
+    Value: !Ref ErrorAlarm
